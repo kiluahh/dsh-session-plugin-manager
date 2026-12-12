@@ -1,5 +1,5 @@
-import { homedir } from 'node:os'
 import { join } from 'node:path'
+import { isUsableProfileDir, resolveDshHome, resolveProfileDir } from './lib/paths.js'
 import { resolveConfig } from './lib/config.js'
 import { createStateStore } from './lib/state.js'
 import { createToolMapper } from './lib/tool-map.js'
@@ -18,12 +18,19 @@ export const inject = ['tools', 'agents']
  */
 export function apply(ctx, input = {}) {
   const config = resolveConfig(input)
-  const home = process.env.DSH_HOME || join(homedir(), '.dsh')
+  const profileContext = ctx.get('profileContext')
+  const pluginManager = ctx.get('pluginManager')
+  const home = resolveDshHome({ profileContext })
   const stateFile = config.stateFile || join(home, 'session-plugin-manager', 'state.json')
-  const profileDir = process.env.DSH_PROFILE_DIR || join(home, 'profiles', process.env.DSH_PROFILE || 'desktop')
+  const profileDir = resolveProfileDir({ profileContext, pluginManager, home })
+  if (!isUsableProfileDir(profileDir)) {
+    ctx.logger?.warn?.(
+      `[session-plugin-manager] 找不到活动 profile 目录（${profileDir}）：插件目录扫描会全部落空，` +
+        '面板里的插件都会显示为「未收录工具」。请检查 profileContext 或 DSH_PROFILE_DIR。',
+    )
+  }
   const state = createStateStore(stateFile, { logger: ctx.logger })
   const mapper = createToolMapper({ profileDir, config, logger: ctx.logger })
-  const pluginManager = ctx.get('pluginManager')
   const catalog = createCatalog({
     pluginManager,
     mapper,

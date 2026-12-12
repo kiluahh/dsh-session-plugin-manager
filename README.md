@@ -13,7 +13,7 @@ Per-session plugin switches in the **DeepSeek Harness** right sidebar. Turn a pl
 - Toggling a plugin **off for this session**:
   - hides its tools from the model with `agent.ctx.tools.restrict({ deny })` — they are absent from the next request's tool definitions, so the model cannot see or call them;
   - shadows any registered prompt section/context with an empty same-name section (scoped system-prompt shadowing);
-  - for skill providers declared in `skillProviders`, registers each skill as a same-name runtime skill with `modelInvocable: false, userInvocable: false` — the skill catalog omits them and `skill` refuses to load them.
+  - for each skill provider the bundle owns (detected automatically when the provider name is the bundle's module name, or declared in `skillProviders`), registers each skill as a same-name runtime skill with `modelInvocable: false, userInvocable: false` — the skill catalog omits them and `skill` refuses to load them.
 - State is stored per `sessionId` at `$DSH_HOME/session-plugin-manager/state.json` and restored when the session reopens or DSH restarts.
 
 ## What it does not do
@@ -27,6 +27,7 @@ Per-session plugin switches in the **DeepSeek Harness** right sidebar. Turn a pl
 
 - DSH with the `sidebarRightTabs` client service and the `pluginManager` host service (tested on `0.2.2-rc.1`).
 - No runtime dependencies outside DSH; the code uses Node built-ins only.
+- Windows, macOS and Linux alike: the active profile is read from the `profileContext` service the DSH launcher provides (`{ name, dir, home }`), never from a hardcoded profile name. Set `DSH_PROFILE_DIR` only to override it deliberately.
 
 ## Install
 
@@ -41,7 +42,8 @@ Published as [`dsh-session-plugin-manager`](https://www.npmjs.com/package/dsh-se
 ### From a local checkout
 
 ```js
-plugin_manager({ action: 'install_bundle', target: 'D:\\path\\to\\dsh-session-plugin-manager' })
+plugin_manager({ action: 'install_bundle', target: '/path/to/dsh-session-plugin-manager' }) // macOS / Linux
+plugin_manager({ action: 'install_bundle', target: 'D:\\path\\to\\dsh-session-plugin-manager' }) // Windows
 ```
 
 ### From GitHub
@@ -80,7 +82,7 @@ The row `config` in `cordis.patch.yml` accepts:
 | `stateFile` | `$DSH_HOME/session-plugin-manager/state.json` | Per-session state file |
 | `includeOfficial` | `false` | Also list optional official bundles |
 | `toolMap` | `{}` | Module → `{ tools, sections, contexts }`, overrides source scanning |
-| `skillProviders` | `{ "@local/dsh-superpowers": ["superpowers"] }` | Bundle → skill provider names; toggling the bundle shadows that whole provider |
+| `skillProviders` | `{ "@local/dsh-superpowers": ["superpowers"] }` | Bundle → skill provider names; toggling the bundle shadows that whole provider. A provider whose name equals the bundle's own module is detected automatically, so this key only carries aliases (the default one is an alias from an older package name). |
 | `scan` | `true` | Scan package sources to fill missing tool maps |
 | `scanMaxFiles` | `120` | Files read per package |
 | `scanMaxBytes` | `2097152` | Max bytes per file |
@@ -114,7 +116,7 @@ MIT — see [LICENSE](LICENSE).
 - 列表来自 `pluginManager.listBundles()`，和设置页插件列表同源。
 - 关掉一个插件 = 在**当前会话**的 `agent.ctx` 上调用 `ctx.tools.restrict({ deny })`：下一轮请求的工具定义里不再出现这些工具，模型不知道它们存在，也调不到。
 - 扫描到该插件注册的提示词段/上下文时，用同名空段遮蔽（DSH 支持的 scoped shadow）。
-- 插件在 `skillProviders` 里登记了技能提供者时（默认 `@local/dsh-superpowers` → `superpowers`），关闭会把该 provider 名下的每个技能在当前会话注册成**同名、`modelInvocable:false`** 的 runtime skill：技能目录不再列出它们，`skill` 工具加载返回 `not available for model invocation`。
+- 关闭一个带技能的插件时（provider 名与插件模块名相同时自动识别，也可在 `skillProviders` 里写别名），会把该 provider 名下的每个技能在当前会话注册成**同名、`modelInvocable:false`** 的 runtime skill：技能目录不再列出它们，`skill` 工具加载返回 `not available for model invocation`。
 - 状态按 `sessionId` 存到 `$DSH_HOME/session-plugin-manager/state.json`；重开会话、重启 DSH 后恢复。
 
 ### 它不做什么
@@ -129,7 +131,8 @@ MIT — see [LICENSE](LICENSE).
 ```js
 plugin_manager({ action: 'install_bundle', target: 'dsh-session-plugin-manager' }) // npm
 // 或
-plugin_manager({ action: 'install_bundle', target: 'D:\\path\\to\\dsh-session-plugin-manager' })
+plugin_manager({ action: 'install_bundle', target: '/path/to/dsh-session-plugin-manager' }) // macOS / Linux
+plugin_manager({ action: 'install_bundle', target: 'D:\\path\\to\\dsh-session-plugin-manager' }) // Windows
 // 或
 plugin_manager({ action: 'install_bundle', target: 'https://github.com/kiluahh/dsh-session-plugin-manager' })
 ```
@@ -149,11 +152,13 @@ npm 包名：[`dsh-session-plugin-manager`](https://www.npmjs.com/package/dsh-se
 | `stateFile` | `$DSH_HOME/session-plugin-manager/state.json` | 状态文件 |
 | `includeOfficial` | `false` | 是否列官方可选 bundle |
 | `toolMap` | `{}` | 模块名 → `{ tools, sections, contexts }`，覆盖目录扫描 |
-| `skillProviders` | `{ "@local/dsh-superpowers": ["superpowers"] }` | bundle 名 → 该 bundle 的 skill provider 名；关闭时整组遮蔽这些技能 |
+| `skillProviders` | `{ "@local/dsh-superpowers": ["superpowers"] }` | bundle 名 → 该 bundle 的 skill provider 名；关闭时整组遮蔽这些技能。provider 名与 bundle 自身模块名相同时自动识别，这里只需写别名（默认值就是旧包名留下的别名）。 |
 | `scan` | `true` | 是否扫描包源码补映射 |
 | `scanMaxFiles` | `120` | 单包最多读文件数 |
 | `scanMaxBytes` | `2097152` | 单文件上限 |
 | `cacheTtlMs` | `30000` | 目录缓存 |
+
+profile 目录不再写死（旧版默认 `~/.dsh/profiles/desktop`，只在 Windows 那台机器上成立）。现在按 `DSH_PROFILE_DIR`（显式覆盖）→ launcher 注入的 `profileContext.dir` → `pluginManager.profile.dir` → `$DSH_HOME/profiles/$DSH_PROFILE` → 唯一 profile 的顺序解析；状态文件同理使用 `profileContext.home`。解析不到时启动日志会给出警告，而不是让面板静默变成「未收录工具」。
 
 ### 验证
 

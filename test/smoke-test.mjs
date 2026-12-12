@@ -11,6 +11,7 @@ import { createToolMapper, mergeModuleMaps, scanPackage } from '../lib/tool-map.
 import { createCatalog, resolveLocalized } from '../lib/catalog.js'
 import { createRestrictor } from '../lib/restrict.js'
 import { createRoutes } from '../lib/routes.js'
+import { resolveDshHome, resolveProfileDir } from '../lib/paths.js'
 import { apply as applyHost, name as hostName, inject as hostInject } from '../index.js'
 
 const tests = []
@@ -22,12 +23,12 @@ function tempDir(prefix) {
   return mkdtempSync(join(tmpdir(), prefix))
 }
 
-function fakeRequest({ address = '127.0.0.1', headers = {}, body = '', url = '/' } = {}) {
+function fakeRequest({ address = '127.0.0.1', headers = {}, body = '', url = '/', method = 'POST' } = {}) {
   const chunks = body === '' ? [] : [Buffer.from(body)]
   return Object.assign(Readable.from(chunks), {
     socket: { remoteAddress: address },
     headers,
-    method: 'POST',
+    method,
     url,
   })
 }
@@ -727,6 +728,191 @@ test('index: apply wires agent/created and the routes', async () => {
   assert.equal(response.status, 200)
   await new Promise((resolve) => setTimeout(resolve, 20))
   assert.deepEqual(log.restricted, [{ deny: ['web_search_bing'] }])
+})
+
+test('index: resolves the profile dir from profileContext, not a hardcoded desktop name', async () => {
+  const home = tempDir('dspm-home-')
+  const profileDir = join(home, 'profiles', 'web')
+  mkdirSync(profileDir, { recursive: true })
+  writeFileSync(
+    join(profileDir, 'package.json'),
+    JSON.stringify({ name: 'dsh-profile-web', dsh: { profile: { bundles: ['@local/web'] } } }),
+    'utf8',
+  )
+  writePackage(profileDir, '@local/web', "register({ name: 'web_search_bing' })")
+
+  const saved = {
+    home: process.env.DSH_HOME,
+    profile: process.env.DSH_PROFILE,
+    dir: process.env.DSH_PROFILE_DIR,
+  }
+  process.env.DSH_HOME = home
+  process.env.DSH_PROFILE = 'desktop'
+  delete process.env.DSH_PROFILE_DIR
+  try {
+    let capturedRoute
+    const ctx = {
+      tools: { definitions: () => [{ name: 'web_search_bing' }] },
+      agents: { get: () => undefined, list: () => [] },
+      get(name) {
+        if (name === 'profileContext') return { name: 'web', dir: profileDir, home }
+        return undefined
+      },
+      effect(fn) {
+        fn()
+        return () => {}
+      },
+      on() {
+        return () => {}
+      },
+      inject(names, fn) {
+        if (!names.includes('webServer')) return () => {}
+        fn({
+          webServer: {
+            register(route) {
+              capturedRoute = route
+              return () => {}
+            },
+          },
+          effect(fn) {
+            fn()
+            return () => {}
+          },
+        })
+        return () => {}
+      },
+      logger: { warn() {} },
+    }
+    applyHost(ctx, { stateFile: join(tempDir('dspm-state-'), 'state.json') })
+    await new Promise((resolve) => setTimeout(resolve, 20))
+    assert.ok(capturedRoute, 'webServer route should be registered')
+
+    const response = fakeResponse()
+    await capturedRoute.handler(
+      fakeRequest({ method: 'GET', url: '/dsh-session-plugin-manager/state?sessionId=session-1' }),
+      response,
+    )
+    assert.equal(response.status, 200)
+    const row = response.body.bundles.find((bundle) => bundle.name === '@local/web')
+    assert.ok(row, 'bundle row should be listed')
+    assert.deepEqual(row.tools, ['web_search_bing'])
+    assert.equal(row.hideable, true)
+  } finally {
+    for (const [key, value] of [
+      ['DSH_HOME', saved.home],
+      ['DSH_PROFILE', saved.profile],
+      ['DSH_PROFILE_DIR', saved.dir],
+    ]) {
+      if (value === undefined) delete process.env[key]
+      else process.env[key] = value
+    }
+  }
+})
+
+test('paths: discovers the only profile under DSH home, and does not guess among several', () => {
+  const home = tempDir('dspm-home-')
+  assert.equal(resolveProfileDir({ home, env: {} }), join(home, 'profiles', 'desktop'))
+
+  const web = join(home, 'profiles', 'web')
+  mkdirSync(web, { recursive: true })
+  writeFileSync(join(web, 'package.json'), '{}', 'utf8')
+  assert.equal(resolveProfileDir({ home, env: {} }), web)
+
+  const cli = join(home, 'profiles', 'cli')
+  mkdirSync(cli, { recursive: true })
+  writeFileSync(join(cli, 'package.json'), '{}', 'utf8')
+  assert.equal(resolveProfileDir({ home, env: {} }), join(home, 'profiles', 'desktop'))
+})
+
+test('paths: explicit env and profileContext outrank discovery', () => {
+  const home = tempDir('dspm-home-')
+  const web = join(home, 'profiles', 'web')
+  mkdirSync(web, { recursive: true })
+  writeFileSync(join(web, 'package.json'), '{}', 'utf8')
+
+  assert.equal(resolveProfileDir({ home, env: { DSH_PROFILE_DIR: '/explicit/dir' } }), '/explicit/dir')
+  assert.equal(resolveProfileDir({ profileContext: { dir: '/context/dir' }, home, env: {} }), '/context/dir')
+  assert.equal(
+    resolveProfileDir({ pluginManager: { profile: { dir: '/manager/dir' } }, home, env: {} }),
+    '/manager/dir',
+  )
+  assert.equal(resolveProfileDir({ home, env: { DSH_PROFILE: 'web' } }), web)
+})
+
+test('paths: DSH home prefers profileContext, then DSH_HOME, then ~/.dsh', () => {
+  assert.equal(resolveDshHome({ profileContext: { home: '/context/home' }, env: { DSH_HOME: '/env/home' } }), '/context/home')
+  assert.equal(resolveDshHome({ env: { DSH_HOME: '/env/home' }, homeDir: '/someone' }), '/env/home')
+  assert.equal(resolveDshHome({ env: {}, homeDir: '/someone' }), join('/someone', '.dsh'))
+})
+
+test('index: warns when the resolved profile dir has no package.json', async () => {
+  const home = tempDir('dspm-home-')
+  const warnings = []
+  const saved = { home: process.env.DSH_HOME, dir: process.env.DSH_PROFILE_DIR }
+  process.env.DSH_HOME = home
+  process.env.DSH_PROFILE_DIR = join(home, 'profiles', 'missing')
+  try {
+    const ctx = {
+      tools: { definitions: () => [] },
+      agents: { get: () => undefined, list: () => [] },
+      get: () => undefined,
+      effect(fn) {
+        fn()
+        return () => {}
+      },
+      on() {
+        return () => {}
+      },
+      inject() {
+        return () => {}
+      },
+      logger: { warn: (message) => warnings.push(String(message)) },
+    }
+    applyHost(ctx, { stateFile: join(tempDir('dspm-state-'), 'state.json') })
+    await new Promise((resolve) => setTimeout(resolve, 20))
+    assert.ok(
+      warnings.some((message) => message.includes('找不到活动 profile 目录')),
+      `expected a profile-dir warning, got: ${JSON.stringify(warnings)}`,
+    )
+  } finally {
+    for (const [key, value] of [
+      ['DSH_HOME', saved.home],
+      ['DSH_PROFILE_DIR', saved.dir],
+    ]) {
+      if (value === undefined) delete process.env[key]
+      else process.env[key] = value
+    }
+  }
+})
+
+test('catalog: infers a skill provider whose name is the bundle module', async () => {
+  const catalog = createCatalog({
+    pluginManager: {
+      async listBundles() {
+        return [
+          {
+            name: 'superpowers-dsh',
+            installed: true,
+            enabled: true,
+            official: false,
+            rows: [{ moduleName: 'superpowers-dsh' }],
+          },
+        ]
+      },
+    },
+    mapper: {
+      forModules() {
+        return { 'superpowers-dsh': { tools: [], sections: [], contexts: [], reason: 'scanned' } }
+      },
+    },
+    config: { includeOfficial: false, toolMap: {}, skillProviders: {} },
+    logger: console,
+    profileDir: tmpdir(),
+    listSkills: async () => [{ name: 'brainstorming', provider: 'superpowers-dsh' }],
+  })
+  const rows = await catalog.ensure([])
+  assert.deepEqual(rows[0].skills, ['brainstorming'])
+  assert.equal(rows[0].hideable, true)
 })
 
 let failed = 0
